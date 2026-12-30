@@ -3,6 +3,9 @@ import {
   MSProspectorClient,
   MSProspectorApiError,
   MSPROSPECTOR_ORIGIN,
+  MAX_RESPONSE_BYTES,
+  assertValidLeadId,
+  readResponseText,
 } from "../../sdk/msprospector-client.js";
 import { DOCUMENTED_LEAD, getResponse, listResponse } from "../fixtures/leads.js";
 
@@ -47,7 +50,7 @@ describe("MSProspectorClient", () => {
     expect(calls[0]?.init?.redirect).toBe("error");
   });
 
-  it("passes cursor and encodes lead ids as a single path segment", async () => {
+  it("passes cursor and encodes validated lead ids as a single path segment", async () => {
     installFetch((url) => {
       if (url.includes("/leads/")) {
         return new Response(JSON.stringify(getResponse(DOCUMENTED_LEAD)), {
@@ -64,11 +67,109 @@ describe("MSProspectorClient", () => {
     await client.listLeads({ limit: 10, cursor: "abc/def" });
     expect(calls[0]?.url).toContain("cursor=abc%2Fdef");
 
-    const weirdId = "id/with spaces?x=1";
-    await client.getLead(weirdId);
-    expect(calls[1]?.url).toBe(
-      `${MSPROSPECTOR_ORIGIN}/api/v1/leads/${encodeURIComponent(weirdId)}`,
+    const id = "lead_abc-123";
+    await client.getLead(id);
+    expect(calls[1]?.url).toBe(`${MSPROSPECTOR_ORIGIN}/api/v1/leads/${id}`);
+  });
+
+  it("rejects invalid lead ids before building the path", async () => {
+    installFetch(() => new Response("{}", { status: 200 }));
+    const client = new MSProspectorClient({ apiKey: API_KEY });
+    for (const id of [".", "..", "id/with spaces", "a?b", "a#b", "a.b", "../x", ""]) {
+      const err = await client.getLead(id).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(MSProspectorApiError);
+      expect((err as MSProspectorApiError).code).toBe("bad_request");
+      expect((err as MSProspectorApiError).message).toMatch(/letters, digits, underscores, and hyphens/);
+    }
+    expect(calls).toHaveLength(0);
+    expect(() => assertValidLeadId("ok_id-1")).not.toThrow();
+  });
+
+  it("redacts upstream and transport error text from returned messages", async () => {
+    installFetch(
+      () =>
+        new Response(JSON.stringify({ error: "secret vendor detail with key fragment" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        }),
     );
+    const badParam = await new MSProspectorClient({
+      apiKey: API_KEY,
+      sleep: async () => undefined,
+    })
+      .listLeads()
+      .catch((e: unknown) => e);
+    expect(badParam).toBeInstanceOf(MSProspectorApiError);
+    expect((badParam as Error).message).toBe("MSProspector rejected the request (bad parameter)");
+    expect(String(badParam)).not.toContain("secret vendor");
+    expect(String(badParam)).not.toContain(API_KEY);
+
+    installFetch(
+      () =>
+        new Response(JSON.stringify({ error: "internal boom leaked" }), {
+          status: 502,
+          headers: { "Content-Type": "application/json" },
+        }),
+    );
+    const upstream = await new MSProspectorClient({
+      apiKey: API_KEY,
+      sleep: async () => undefined,
+    })
+      .listLeads()
+      .catch((e: unknown) => e);
+    expect((upstream as Error).message).toBe("MSProspector API error (502)");
+    expect(String(upstream)).not.toContain("internal boom");
+
+    installFetch(() => {
+      throw new TypeError(
+        `fetch failed: Header contains invalid characters: Authorization: Bearer ${API_KEY}`,
+      );
+    });
+    const transport = await new MSProspectorClient({
+      apiKey: API_KEY,
+      sleep: async () => undefined,
+    })
+      .listLeads()
+      .catch((e: unknown) => e);
+    expect(transport).toBeInstanceOf(MSProspectorApiError);
+    expect((transport as Error).message).toBe("MSProspector request failed");
+    expect(String(transport)).not.toContain(API_KEY);
+    expect(String(transport)).not.toContain("Authorization");
+  });
+
+  it("caps upstream response body size and fails cleanly when exceeded", async () => {
+    const oversized = "x".repeat(MAX_RESPONSE_BYTES + 1);
+    installFetch(
+      () =>
+        new Response(oversized, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": String(oversized.length),
+          },
+        }),
+    );
+    const client = new MSProspectorClient({ apiKey: API_KEY });
+    const err = await client.listLeads().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(MSProspectorApiError);
+    expect((err as MSProspectorApiError).message).toMatch(/size limit/);
+
+    // Streamed body without Content-Length still trips the byte cap.
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new TextEncoder().encode("y".repeat(64 * 1024));
+        let sent = 0;
+        while (sent <= MAX_RESPONSE_BYTES) {
+          controller.enqueue(chunk);
+          sent += chunk.byteLength;
+        }
+        controller.close();
+      },
+    });
+    const streamed = new Response(stream, { status: 200 });
+    await expect(readResponseText(streamed, MAX_RESPONSE_BYTES)).rejects.toMatchObject({
+      message: expect.stringMatching(/size limit/),
+    });
   });
 
   it("maps 401/403/404 to clear messages and never returns the key", async () => {

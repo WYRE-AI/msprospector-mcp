@@ -1,4 +1,6 @@
-FROM node:26-alpine AS builder
+# Digest pin for node:26.15.1-alpine (multi-arch index). Matches the WYRE fleet
+# pin (e.g. cisa-mcp); bump deliberately after verifying the registry digest.
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS builder
 WORKDIR /app
 COPY package*.json .npmrc ./
 ARG GITHUB_TOKEN
@@ -8,10 +10,9 @@ RUN echo "//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}" >> .npmrc && \
 COPY . .
 RUN npm run build
 
-FROM node:26-alpine AS runner
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS runner
 
-# Pull patched busybox (1.38.0-r13+) for CVE-2026-124747, CVE-2026-38753,
-# CVE-2026-38755 and CVE-2025-60876; the node:26-alpine base still ships 1.38.0-r9
+# Pull patched busybox when the base still ships an older revision.
 RUN apk upgrade --no-cache busybox busybox-binsh
 LABEL io.modelcontextprotocol.server.name="io.github.WYRE-AI/msprospector-mcp"
 WORKDIR /app

@@ -6,15 +6,23 @@ on:
   pull_request:
     branches: [main]
 
-# Thin caller for the canonical reusable release pipeline. The build →
-# semantic-release → Docker → MCP Registry → security chain (tag-based release
-# detection + correct gating) lives in the public WYRE-AI/reusable-workflows repo so every *-mcp
-# repo stays in lockstep instead of drifting per-repo. PR-time lint/test gating
-# is each repo's ci.yml concern; this workflow only runs the release path.
-# Caller jobs grant the token scopes the reusable jobs request (a reusable can
-# only reduce, never expand, caller-granted scope).
+# Split callers (WYREAI-714 / reusable-workflows README): a caller's permissions
+# are a ceiling for every nested job. PR runs the verify-only reusable workflow
+# with read-only grants; push runs the release workflow with write grants.
+# Do not merge these into one job — permissions cannot be conditional.
+# No secrets: inherit — release uses GITHUB_TOKEN only; deploy remains disabled.
 jobs:
+  verify:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      packages: read
+    uses: WYRE-AI/reusable-workflows/.github/workflows/mcp-server-verify.yml@4c8ca0362e784d01f7ad262ecd09132f8484f0e1
+    with:
+      node-version: "22"
+
   release:
+    if: github.event_name == 'push'
     permissions:
       actions: read # security job: SARIF upload reads workflow-run metadata
       contents: write
@@ -27,4 +35,3 @@ jobs:
     with:
       server-name: msprospector-mcp
       image-name: ghcr.io/wyre-ai/msprospector-mcp
-    secrets: inherit

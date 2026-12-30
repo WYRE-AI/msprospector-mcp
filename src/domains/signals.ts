@@ -129,7 +129,7 @@ function matchesFilters(lead: Lead, filters: ListFilters): boolean {
   return true;
 }
 
-/** List/summary view of a lead without contact details. */
+/** List/summary view of a lead without contact details or company phone. */
 export function toListSignal(lead: Lead): Record<string, unknown> {
   return {
     id: lead.id,
@@ -143,7 +143,6 @@ export function toListSignal(lead: Lead): Record<string, unknown> {
       industry: lead.company?.industry ?? null,
       employee_count: lead.company?.employee_count ?? null,
       linkedin: lead.company?.linkedin ?? null,
-      phone: lead.company?.phone ?? null,
     },
     signal: {
       type: lead.signal?.type ?? null,
@@ -159,10 +158,16 @@ export function toListSignal(lead: Lead): Record<string, unknown> {
   };
 }
 
-/** Full lead including contact details. */
+/** Full lead including company phone and contact details. */
 export function toFullSignal(lead: Lead): Record<string, unknown> {
+  const list = toListSignal(lead);
+  const company = (list.company ?? {}) as Record<string, unknown>;
   return {
-    ...toListSignal(lead),
+    ...list,
+    company: {
+      ...company,
+      phone: lead.company?.phone ?? null,
+    },
     contact: {
       name: lead.contact?.name ?? null,
       title: lead.contact?.title ?? null,
@@ -331,7 +336,7 @@ export const signalsHandler: DomainHandler = {
       `List MSProspector lead signals from the customer's feed (newest first). ` +
         `Filters (min_score, hot_only, signal_type, company, company_domain, state, city, since, until) ` +
         `are applied client-side over a bounded scan of up to 500 recent leads. ` +
-        `Contact details are omitted from list results — use msprospector_get_signal for the full lead. ` +
+        `Contact details and company phone are omitted from list results — use msprospector_get_signal for the full lead. ` +
         `Results include scanned, truncated, and next_cursor for continuation. ` +
         UNTRUSTED_LEAD_NOTICE,
       {

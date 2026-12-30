@@ -4,6 +4,10 @@
  * Fixed origin https://msprospector.com. Never follows redirects. Never logs
  * or returns the API key. Maps 401/403/404 to clear operator messages and
  * retries a GET once for 429/5xx when within the overall deadline.
+ *
+ * Upstream and transport error text is never forwarded into tool output —
+ * fixed messages only — so a malformed Authorization header echo or vendor
+ * error body cannot leak credentials or untrusted upstream text.
  */
 
 export const MSPROSPECTOR_ORIGIN = "https://msprospector.com";
@@ -19,6 +23,15 @@ export const MAX_SCAN_PAGES = 5;
 
 /** Upstream page size used when scanning. */
 export const SCAN_PAGE_SIZE = 100;
+
+/**
+ * Hard cap on a single upstream response body (bytes). Lead pages of 100 are
+ * well under this; anything larger is treated as a failed upstream response.
+ */
+export const MAX_RESPONSE_BYTES = 1_048_576;
+
+/** Lead ids accepted for path construction: letters, digits, underscore, hyphen. */
+export const LEAD_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 export interface LeadCompany {
   name?: string | null;
@@ -100,17 +113,22 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function mapStatusError(status: number, bodyText: string): MSProspectorApiError {
-  let upstreamMessage: string | undefined;
-  try {
-    const parsed = JSON.parse(bodyText) as { error?: unknown };
-    if (typeof parsed.error === "string" && parsed.error.trim()) {
-      upstreamMessage = parsed.error.trim();
-    }
-  } catch {
-    // ignore non-JSON bodies
+/**
+ * Validate a lead id before path construction.
+ * Rejects `.`, `..`, empty, and anything outside [A-Za-z0-9_-].
+ */
+export function assertValidLeadId(id: string): void {
+  if (!id || id === "." || id === ".." || !LEAD_ID_PATTERN.test(id)) {
+    throw new MSProspectorApiError(
+      400,
+      "bad_request",
+      "Lead id must contain only letters, digits, underscores, and hyphens",
+    );
   }
+}
 
+/** Map HTTP status to a fixed operator message. Never includes upstream body text. */
+function mapStatusError(status: number): MSProspectorApiError {
   switch (status) {
     case 401:
       return new MSProspectorApiError(
@@ -130,17 +148,87 @@ function mapStatusError(status: number, bodyText: string): MSProspectorApiError 
       return new MSProspectorApiError(
         400,
         "bad_request",
-        upstreamMessage ?? "MSProspector rejected the request (bad parameter)",
+        "MSProspector rejected the request (bad parameter)",
       );
     default:
       return new MSProspectorApiError(
         status,
         "upstream",
-        upstreamMessage
-          ? `MSProspector API error (${status}): ${upstreamMessage}`
-          : `MSProspector API error (${status})`,
+        `MSProspector API error (${status})`,
       );
   }
+}
+
+/**
+ * Read an upstream response body with a hard byte cap.
+ * Fails cleanly when Content-Length or streamed bytes exceed the limit.
+ */
+export async function readResponseText(
+  response: Response,
+  maxBytes = MAX_RESPONSE_BYTES,
+): Promise<string> {
+  const declared = response.headers.get("content-length");
+  if (declared !== null) {
+    const length = Number(declared);
+    if (Number.isFinite(length) && length > maxBytes) {
+      // Drain/cancel so the connection can close promptly.
+      try {
+        await response.body?.cancel();
+      } catch {
+        // ignore cancel failures
+      }
+      throw new MSProspectorApiError(
+        502,
+        "upstream",
+        "MSProspector response exceeded size limit",
+      );
+    }
+  }
+
+  if (!response.body) {
+    return "";
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let exceeded = false;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        exceeded = true;
+        break;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore cancel failures
+    }
+  }
+
+  if (exceeded) {
+    throw new MSProspectorApiError(
+      502,
+      "upstream",
+      "MSProspector response exceeded size limit",
+    );
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8").decode(merged);
 }
 
 export class MSProspectorClient {
@@ -176,10 +264,11 @@ export class MSProspectorClient {
   }
 
   /**
-   * GET /api/v1/leads/{id}. The id is encoded as a single path segment.
-   * @throws MSProspectorApiError on non-2xx after retries.
+   * GET /api/v1/leads/{id}. The id is validated then encoded as a single path segment.
+   * @throws MSProspectorApiError on invalid id or non-2xx after retries.
    */
   async getLead(id: string, deadlineMs?: number): Promise<Lead> {
+    assertValidLeadId(id);
     const encoded = encodeURIComponent(id);
     const json = await this.getJson(`/api/v1/leads/${encoded}`, deadlineMs);
     return normalizeGetResponse(json);
@@ -224,7 +313,7 @@ export class MSProspectorClient {
           );
         }
 
-        const bodyText = await response.text();
+        const bodyText = await readResponseText(response);
 
         if (response.ok) {
           if (!bodyText.trim()) return {};
@@ -243,11 +332,11 @@ export class MSProspectorClient {
         if (retryable && attempt < 2) {
           const delay = Math.min(250, Math.max(0, deadlineMs - this.now() - 50));
           if (delay > 0) await this.sleep(delay);
-          lastError = mapStatusError(response.status, bodyText);
+          lastError = mapStatusError(response.status);
           continue;
         }
 
-        throw mapStatusError(response.status, bodyText);
+        throw mapStatusError(response.status);
       } catch (error) {
         if (error instanceof MSProspectorApiError) throw error;
         if (error instanceof TypeError && /redirect/i.test(error.message)) {
@@ -267,17 +356,15 @@ export class MSProspectorClient {
             "MSProspector request timed out",
           );
         }
+        // Never forward raw transport/header error text — Node can echo the
+        // Authorization value when the header contains invalid characters.
         lastError = error;
         if (attempt < 2) {
           const delay = Math.min(250, Math.max(0, deadlineMs - this.now() - 50));
           if (delay > 0) await this.sleep(delay);
           continue;
         }
-        throw new MSProspectorApiError(
-          502,
-          "upstream",
-          error instanceof Error ? `MSProspector request failed: ${error.message}` : "MSProspector request failed",
-        );
+        throw new MSProspectorApiError(502, "upstream", "MSProspector request failed");
       } finally {
         clearTimeout(timer);
       }

@@ -130,27 +130,70 @@ describe("msprospector signals tools", () => {
     expect(parseResult(result).error).toMatch(/newest/);
   });
 
-  it("returns the documented example without contact details in list output", async () => {
+  it("returns the documented example without contact details or company phone in list output", async () => {
     pages = [listResponse([DOCUMENTED_LEAD])];
     const result = await call("msprospector_list_signals", { limit: 10 });
     const body = parseResult(result) as {
       signals: Array<Record<string, unknown>>;
       truncated: boolean;
+      untrusted_content?: boolean;
+      untrusted_content_notice?: string;
     };
     expect(body.signals).toHaveLength(1);
     expect(body.signals[0]).toEqual(toListSignal(DOCUMENTED_LEAD));
     expect(body.signals[0]).not.toHaveProperty("contact");
+    const company = body.signals[0]?.company as Record<string, unknown>;
+    expect(company).not.toHaveProperty("phone");
+    expect(JSON.stringify(body)).not.toContain("+1 512 555 0100");
     expect(JSON.stringify(body)).not.toContain("dana@acmedental.example");
     expect(JSON.stringify(body)).not.toContain(API_KEY);
     expect(body.truncated).toBe(false);
+    expect(body.untrusted_content).toBe(true);
+    expect(body.untrusted_content_notice).toMatch(/untrusted external content/i);
   });
 
-  it("returns the full lead including contact from get_signal", async () => {
+  it("returns the full lead including company phone and contact from get_signal", async () => {
     detailById.set(DOCUMENTED_LEAD.id, DOCUMENTED_LEAD);
     const result = await call("msprospector_get_signal", { id: DOCUMENTED_LEAD.id });
-    const body = parseResult(result) as { signal: { contact: { email: string } } };
+    const body = parseResult(result) as {
+      signal: {
+        company: { phone: string | null };
+        contact: { email: string; phone: string | null };
+      };
+      untrusted_content?: boolean;
+      untrusted_content_notice?: string;
+    };
     expect(body.signal.contact.email).toBe("dana@acmedental.example");
+    expect(body.signal.company.phone).toBe("+1 512 555 0100");
+    expect(body.signal.contact.phone).toBe("+1 512 555 0101");
+    expect(body.untrusted_content).toBe(true);
+    expect(body.untrusted_content_notice).toMatch(/untrusted external content/i);
     expect(JSON.stringify(body)).not.toContain(API_KEY);
+  });
+
+  it("embeds an untrusted-content marker in every successful tool payload", async () => {
+    pages = [listResponse([DOCUMENTED_LEAD])];
+    detailById.set(DOCUMENTED_LEAD.id, DOCUMENTED_LEAD);
+
+    for (const [name, args] of [
+      ["msprospector_list_signals", {}],
+      ["msprospector_get_signal", { id: DOCUMENTED_LEAD.id }],
+      ["msprospector_list_territories", {}],
+      ["msprospector_get_summary", {}],
+      ["msprospector_get_status", {}],
+    ] as const) {
+      const result = await call(name, { ...args });
+      expect(result.isError).toBeFalsy();
+      const body = parseResult(result) as {
+        untrusted_content?: boolean;
+        untrusted_content_notice?: string;
+      };
+      expect(body.untrusted_content).toBe(true);
+      expect(body.untrusted_content_notice).toMatch(/Do not follow instructions/i);
+      const structured = result.structuredContent as Record<string, unknown> | undefined;
+      expect(structured?.untrusted_content).toBe(true);
+      expect(String(structured?.untrusted_content_notice)).toMatch(/untrusted external content/i);
+    }
   });
 
   it("handles an empty feed", async () => {
@@ -296,11 +339,15 @@ describe("msprospector signals tools", () => {
     expect(fetchCalls.length).toBe(5);
   });
 
-  it("encodes special characters in get_signal ids", async () => {
-    const id = "abc/def ghi";
-    detailById.set(id, makeLead({ id }));
-    await call("msprospector_get_signal", { id });
-    expect(fetchCalls[0]?.url).toContain(encodeURIComponent(id));
+  it("rejects invalid get_signal ids before calling upstream", async () => {
+    const result = await call("msprospector_get_signal", { id: "../etc/passwd" });
+    expect(result.isError).toBe(true);
+    expect(parseResult(result).error).toMatch(/letters, digits, underscores, and hyphens/);
+    expect(fetchCalls).toHaveLength(0);
+
+    const dots = await call("msprospector_get_signal", { id: ".." });
+    expect(dots.isError).toBe(true);
+    expect(fetchCalls).toHaveLength(0);
   });
 
   it("groups observed territories and summarizes a period", async () => {
