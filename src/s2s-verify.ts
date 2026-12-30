@@ -27,6 +27,14 @@ export const S2S_HEADER = "x-gateway-s2s";
 
 const HEADER_VALUE_RE = /^t=(\d{1,15}),v1=([0-9a-f]{64})$/;
 
+/**
+ * Verify a gateway S2S header against this container's derived secret.
+ *
+ * @param headerValue - `X-Gateway-S2S` value (`t=<unix>,v1=<hex>`), or undefined
+ * @param secret - Opaque per-vendor secret; empty always fails
+ * @param maxSkewSeconds - Allowed clock skew in seconds (default 300)
+ * @returns `true` only when the header is well-formed, in-window, and the HMAC matches
+ */
 export function verifyS2sHeader(
   headerValue: string | undefined,
   secret: string,

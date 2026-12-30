@@ -55,6 +55,10 @@ const TERRITORY_ARGS = ["since", "until", "limit"] as const;
 const SUMMARY_ARGS = ["since", "until"] as const;
 const STATUS_ARGS = [] as const;
 
+/**
+ * Client-side list/summary/territory filters.
+ * `sinceMs` is inclusive and `untilMs` is exclusive on `routed_at`.
+ */
 export interface ListFilters {
   min_score?: number;
   hot_only?: boolean;
@@ -329,6 +333,11 @@ function defaultSinceMs(): number {
   return Date.now() - 7 * 24 * 60 * 60 * 1000;
 }
 
+/**
+ * Domain handler for the five MSProspector tools.
+ * Failures become `{ isError: true }` results; vendor failures include the
+ * HTTP status and a redacted fixed message.
+ */
 export const signalsHandler: DomainHandler = {
   tools: [
     tool(
@@ -476,7 +485,7 @@ export const signalsHandler: DomainHandler = {
       }
     } catch (error) {
       if (error instanceof MSProspectorApiError) {
-        return toolError(error.message);
+        return toolError(`${error.message} (HTTP ${error.status})`);
       }
       const message = error instanceof Error ? error.message : String(error);
       return toolError(message);

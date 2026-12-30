@@ -53,7 +53,8 @@ describe("getCredentials / getClient", () => {
     const resultA = runWithCredentials({ apiKey: "msp_live_tenant-a" }, async () => {
       const keyA = getCredentials()?.apiKey;
       await held;
-      return keyA;
+      const keyAAfter = getCredentials()?.apiKey;
+      return { keyA, keyAAfter };
     });
 
     const resultB = (async () => {
@@ -63,7 +64,9 @@ describe("getCredentials / getClient", () => {
     })();
 
     const [a, b] = await Promise.all([resultA, resultB]);
-    expect(a).toBe("msp_live_tenant-a");
+    expect(a.keyA).toBe("msp_live_tenant-a");
+    expect(a.keyAAfter).toBe("msp_live_tenant-a");
     expect(b).toBe("msp_live_tenant-b");
   });
+
 });

@@ -9,6 +9,7 @@
 
 import { createHmac } from "node:crypto";
 import type { Server } from "node:http";
+import { format } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { startHttp } from "../index.js";
 import { DOCUMENTED_LEAD, listResponse } from "./fixtures/leads.js";
@@ -127,7 +128,7 @@ beforeEach(() => {
   errorLogs = [];
   upstreamCalls = [];
   vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
-    errorLogs.push(args.map((arg) => (typeof arg === "string" ? arg : JSON.stringify(arg))).join(" "));
+    errorLogs.push(format(...args));
   });
 });
 
@@ -144,6 +145,15 @@ afterEach(async () => {
 });
 
 describe("HTTP startup", () => {
+  it("captures Error messages and stacks so credential leaks cannot hide", () => {
+    const err = new Error(HEADER_API_KEY);
+    console.error(err);
+    const text = logged();
+    expect(text).toContain(HEADER_API_KEY);
+    expect(text).toContain("Error");
+    expect(text).toMatch(/Error: /);
+  });
+
   it("refuses to start when CONDUIT_S2S_SECRET is empty", async () => {
     const exit = exitSpy();
     await expect(startHttp()).rejects.toThrow("process.exit:1");

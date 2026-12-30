@@ -164,6 +164,18 @@ function credentialsFromHeaders(req: IncomingMessage): MSProspectorCredentials |
   return { apiKey };
 }
 
+/**
+ * Start the Streamable HTTP listener and return the bound server.
+ *
+ * Requires a real `CONDUIT_S2S_SECRET` unless `MCP_ALLOW_INSECURE_DEV=1`.
+ * The insecure-dev bypass binds `127.0.0.1` only. Host and port come from
+ * `MCP_HTTP_HOST` / `MCP_HTTP_PORT` (or `PORT`). Gateway mode (`AUTH_MODE=gateway`)
+ * reads `X-MSProspector-API-Key` per request and never falls back to env keys.
+ *
+ * The caller owns the returned server and must `close()` it. Startup failures
+ * (missing/placeholder secret, invalid port, insecure-dev on a non-loopback
+ * host) refuse to listen and terminate via `process.exit(1)`.
+ */
 export async function startHttp(): Promise<HttpServer> {
   const { secret: s2sSecret, insecureDev } = resolveHttpS2s();
   const host = resolveBindHost(insecureDev);

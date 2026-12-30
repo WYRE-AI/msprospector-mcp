@@ -143,6 +143,11 @@ export function filterFingerprint(filters: Record<string, unknown>): string {
   return createHash("sha256").update(JSON.stringify(normalized)).digest("hex").slice(0, 16);
 }
 
+/**
+ * Opaque continuation cursor for client-side filtered scans.
+ * Bound to the filter fingerprint `f`; resume uses upstream cursor `c` and
+ * offset `o` into that page's unique filtered matches.
+ */
 export interface ScanCursor {
   v: 1;
   /** Upstream next_cursor for the page currently being walked, or null for first page. */

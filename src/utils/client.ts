@@ -11,12 +11,22 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { MSProspectorClient } from "../sdk/msprospector-client.js";
 
+/** Per-request or env credentials for the MSProspector API. */
 export interface MSProspectorCredentials {
   apiKey: string;
 }
 
+/**
+ * Request-scoped credential store. Gateway HTTP handlers run each request
+ * inside {@link runWithCredentials} so concurrent tenants never share env.
+ */
 export const credentialStore = new AsyncLocalStorage<MSProspectorCredentials>();
 
+/**
+ * Run `fn` with `creds` bound to the current async context.
+ * The binding lasts for the duration of `fn` (including awaited work) and is
+ * not visible to callers after `fn` settles.
+ */
 export function runWithCredentials<T>(creds: MSProspectorCredentials, fn: () => T): T {
   return credentialStore.run(creds, fn);
 }
@@ -34,6 +44,11 @@ export function cleanCredential(value: string | undefined): string | undefined {
   return trimmed;
 }
 
+/**
+ * Resolve credentials for the current call.
+ * Per-request AsyncLocalStorage values win over `MSPROSPECTOR_API_KEY`.
+ * Returns null when neither source has a usable key.
+ */
 export function getCredentials(): MSProspectorCredentials | null {
   const perRequest = credentialStore.getStore();
   if (perRequest) return perRequest;

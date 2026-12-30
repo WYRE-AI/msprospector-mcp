@@ -137,6 +137,94 @@ describe("MSProspectorClient", () => {
     expect(String(transport)).not.toContain("Authorization");
   });
 
+  it("maps an oversized 401 to the auth error without reading the body", async () => {
+    const oversized = "x".repeat(MAX_RESPONSE_BYTES + 1);
+    installFetch(
+      () =>
+        new Response(oversized, {
+          status: 401,
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": String(oversized.length),
+          },
+        }),
+    );
+    const err = await new MSProspectorClient({ apiKey: API_KEY })
+      .listLeads()
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(MSProspectorApiError);
+    expect(err).toMatchObject({
+      status: 401,
+      code: "unauthorized",
+      message: "Reconnect MSProspector with a valid API key",
+    });
+    expect(String(err)).not.toMatch(/size limit/);
+  });
+
+  it("retries an oversized 503 once and then succeeds", async () => {
+    let n = 0;
+    const oversized = "x".repeat(MAX_RESPONSE_BYTES + 1);
+    installFetch(() => {
+      n += 1;
+      if (n === 1) {
+        return new Response(oversized, {
+          status: 503,
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": String(oversized.length),
+          },
+        });
+      }
+      return new Response(JSON.stringify(listResponse([DOCUMENTED_LEAD])), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    const sleep = vi.fn(async () => undefined);
+    const page = await new MSProspectorClient({ apiKey: API_KEY, sleep }).listLeads({ limit: 1 });
+    expect(page.data).toHaveLength(1);
+    expect(calls).toHaveLength(2);
+    expect(sleep).toHaveBeenCalled();
+  });
+
+  it("surfaces an oversized 503 as HTTP 503 after the retry", async () => {
+    const oversized = "x".repeat(MAX_RESPONSE_BYTES + 1);
+    installFetch(
+      () =>
+        new Response(oversized, {
+          status: 503,
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": String(oversized.length),
+          },
+        }),
+    );
+    const sleep = vi.fn(async () => undefined);
+    const err = await new MSProspectorClient({ apiKey: API_KEY, sleep })
+      .listLeads()
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({ status: 503, message: "MSProspector API error (503)" });
+    expect(String(err)).not.toMatch(/size limit/);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("rejects list responses whose data field is not an array", async () => {
+    for (const body of [{}, { data: null }, { data: {} }, { data: "nope" }]) {
+      installFetch(
+        () =>
+          new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+      );
+      const err = await new MSProspectorClient({ apiKey: API_KEY })
+        .listLeads()
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(MSProspectorApiError);
+      expect((err as MSProspectorApiError).message).toMatch(/data was not an array/);
+    }
+  });
+
   it("caps upstream response body size and fails cleanly when exceeded", async () => {
     const oversized = "x".repeat(MAX_RESPONSE_BYTES + 1);
     installFetch(
@@ -223,7 +311,8 @@ describe("MSProspectorClient", () => {
     );
     const sleep = vi.fn(async () => undefined);
     const client = new MSProspectorClient({ apiKey: API_KEY, sleep });
-    await expect(client.listLeads()).rejects.toBeInstanceOf(MSProspectorApiError);
+    const err = await client.listLeads().catch((e: unknown) => e);
+    expect(err).toMatchObject({ status: 503, message: "MSProspector API error (503)" });
     expect(calls).toHaveLength(2);
   });
 

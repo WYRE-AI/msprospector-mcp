@@ -42,6 +42,11 @@ export const DOCUMENTED_LEAD: Lead = {
     "https://msprospector.com/signals/feed#00000000-0000-0000-0000-000000000000",
 };
 
+/**
+ * Build a lead from {@link DOCUMENTED_LEAD}. Top-level overrides replace
+ * matching fields; `company`, `signal`, and `contact` are merged field-wise
+ * so unspecified nested fixture values remain.
+ */
 export function makeLead(overrides: Partial<Lead> & { id: string }): Lead {
   return {
     ...DOCUMENTED_LEAD,
@@ -61,10 +66,12 @@ export function makeLead(overrides: Partial<Lead> & { id: string }): Lead {
   };
 }
 
+/** Wrap leads in the documented list-leads response shape. */
 export function listResponse(leads: Lead[], next_cursor: string | null = null) {
   return { data: leads, next_cursor };
 }
 
+/** Wrap one lead in the documented get-lead response shape. */
 export function getResponse(lead: Lead) {
   return { data: lead };
 }

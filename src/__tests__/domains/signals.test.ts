@@ -216,17 +216,35 @@ describe("msprospector signals tools", () => {
     const unauthorized = await call("msprospector_get_signal", { id: "bad" });
     expect(unauthorized.isError).toBe(true);
     expect(parseResult(unauthorized).error).toMatch(/valid API key/);
+    expect(parseResult(unauthorized).error).toMatch(/HTTP 401/);
 
     detailById.set("gone", "403");
     const forbidden = await call("msprospector_get_signal", { id: "gone" });
     expect(forbidden.isError).toBe(true);
     expect(parseResult(forbidden).error).toMatch(/subscription has ended/);
+    expect(parseResult(forbidden).error).toMatch(/HTTP 403/);
 
     detailById.set("missing", "404");
     const missing = await call("msprospector_get_signal", { id: "missing" });
     expect(missing.isError).toBe(true);
     expect(parseResult(missing).error).toMatch(/Lead not found/);
+    expect(parseResult(missing).error).toMatch(/HTTP 404/);
+    expect(parseResult(missing).error).not.toMatch(/not found"/i);
   });
+
+  it("rejects a successful list response whose data is not an array", async () => {
+    globalThis.fetch = vi.fn(async () =>
+      new Response(JSON.stringify({ data: null, next_cursor: null }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    ) as typeof fetch;
+    const result = await call("msprospector_get_status");
+    expect(result.isError).toBe(true);
+    expect(parseResult(result).error).toMatch(/data was not an array/);
+    expect(parseResult(result).error).toMatch(/HTTP 502/);
+  });
+
 
   it("continues with a cursor within a single filtered page", async () => {
     const leads = Array.from({ length: 5 }, (_, i) =>

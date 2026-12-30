@@ -33,6 +33,7 @@ export const MAX_RESPONSE_BYTES = 1_048_576;
 /** Lead ids accepted for path construction: letters, digits, underscore, hyphen. */
 export const LEAD_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 
+/** Company fields returned on a lead. Free-text values are untrusted. */
 export interface LeadCompany {
   name?: string | null;
   domain?: string | null;
@@ -45,6 +46,7 @@ export interface LeadCompany {
   employee_count?: number | null;
 }
 
+/** Signal fields returned on a lead. Summaries and pitches are untrusted. */
 export interface LeadSignal {
   type?: string | null;
   summary?: string | null;
@@ -55,6 +57,10 @@ export interface LeadSignal {
   recommended_pitch?: string | null;
 }
 
+/**
+ * Contact person on a lead. Returned only by get-lead; omitted from list views.
+ * These fields are personal data.
+ */
 export interface LeadContact {
   name?: string | null;
   title?: string | null;
@@ -64,6 +70,10 @@ export interface LeadContact {
   linkedin?: string | null;
 }
 
+/**
+ * One MSProspector lead after response validation.
+ * `id` is required; other objects may be null when the vendor omits them.
+ */
 export interface Lead {
   id: string;
   routed_at?: string | null;
@@ -74,15 +84,25 @@ export interface Lead {
   feed_url?: string | null;
 }
 
+/**
+ * Normalized list-leads payload. `data` is always an array after validation;
+ * `next_cursor` is null when the vendor reports no further page.
+ */
 export interface ListLeadsResponse {
   data: Lead[];
   next_cursor: string | null;
 }
 
+/** Normalized get-lead payload. `data` is a single validated lead. */
 export interface GetLeadResponse {
   data: Lead;
 }
 
+/**
+ * Operator-facing API failure. `status` is the vendor HTTP status (or a local
+ * 4xx/5xx stand-in). `message` is a fixed string and never includes upstream
+ * body text or credentials.
+ */
 export class MSProspectorApiError extends Error {
   readonly status: number;
   readonly code: "unauthorized" | "forbidden" | "not_found" | "bad_request" | "upstream";
@@ -99,6 +119,11 @@ export class MSProspectorApiError extends Error {
   }
 }
 
+/**
+ * Constructor options for {@link MSProspectorClient}.
+ * `apiKey` is copied onto the instance and used for the lifetime of that
+ * client; callers must not reuse a client across tenants.
+ */
 export interface MSProspectorClientOptions {
   apiKey: string;
   /** Injectable fetch for tests. */
@@ -156,6 +181,15 @@ function mapStatusError(status: number): MSProspectorApiError {
         "upstream",
         `MSProspector API error (${status})`,
       );
+  }
+}
+
+/** Cancel an unread response body so error/redirect handling does not leak sockets. */
+async function discardResponseBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // ignore cancel failures
   }
 }
 
@@ -231,6 +265,10 @@ export async function readResponseText(
   return new TextDecoder("utf-8").decode(merged);
 }
 
+/**
+ * Stateless Lead API client. Holds the API key for this instance only and
+ * validates list/get JSON after a successful bounded body read.
+ */
 export class MSProspectorClient {
   private readonly apiKey: string;
   private readonly fetchImpl: typeof fetch;
@@ -306,6 +344,7 @@ export class MSProspectorClient {
         });
 
         if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+          await discardResponseBody(response);
           throw new MSProspectorApiError(
             response.status || 302,
             "upstream",
@@ -313,30 +352,31 @@ export class MSProspectorClient {
           );
         }
 
-        const bodyText = await readResponseText(response);
-
-        if (response.ok) {
-          if (!bodyText.trim()) return {};
-          try {
-            return JSON.parse(bodyText) as unknown;
-          } catch {
-            throw new MSProspectorApiError(
-              response.status,
-              "upstream",
-              "MSProspector returned invalid JSON",
-            );
+        // Map/retry error statuses before reading the body so an oversized
+        // 401/503 cannot be rewritten into a 502 size-limit failure.
+        if (!response.ok) {
+          await discardResponseBody(response);
+          const retryable = response.status === 429 || response.status >= 500;
+          if (retryable && attempt < 2) {
+            const delay = Math.min(250, Math.max(0, deadlineMs - this.now() - 50));
+            if (delay > 0) await this.sleep(delay);
+            lastError = mapStatusError(response.status);
+            continue;
           }
+          throw mapStatusError(response.status);
         }
 
-        const retryable = response.status === 429 || response.status >= 500;
-        if (retryable && attempt < 2) {
-          const delay = Math.min(250, Math.max(0, deadlineMs - this.now() - 50));
-          if (delay > 0) await this.sleep(delay);
-          lastError = mapStatusError(response.status);
-          continue;
+        const bodyText = await readResponseText(response);
+        if (!bodyText.trim()) return {};
+        try {
+          return JSON.parse(bodyText) as unknown;
+        } catch {
+          throw new MSProspectorApiError(
+            response.status,
+            "upstream",
+            "MSProspector returned invalid JSON",
+          );
         }
-
-        throw mapStatusError(response.status);
       } catch (error) {
         if (error instanceof MSProspectorApiError) throw error;
         if (error instanceof TypeError && /redirect/i.test(error.message)) {
@@ -383,7 +423,14 @@ function normalizeListResponse(json: unknown): ListLeadsResponse {
   if (!isObject(json)) {
     throw new MSProspectorApiError(502, "upstream", "MSProspector list response was not an object");
   }
-  const data = Array.isArray(json.data) ? json.data : [];
+  if (!Array.isArray(json.data)) {
+    throw new MSProspectorApiError(
+      502,
+      "upstream",
+      "MSProspector list response data was not an array",
+    );
+  }
+  const data = json.data;
   const leads: Lead[] = [];
   for (const item of data) {
     if (!isObject(item) || typeof item.id !== "string" || !item.id) continue;
