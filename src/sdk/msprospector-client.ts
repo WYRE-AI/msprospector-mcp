@@ -189,7 +189,10 @@ async function discardResponseBody(response: Response): Promise<void> {
   try {
     await response.body?.cancel();
   } catch {
-    // ignore cancel failures
+    // Fixed diagnostic only — never log the raw cancel error, URL, or credentials.
+    console.error(
+      `msprospector-mcp: failed to cancel upstream response body (HTTP ${response.status})`,
+    );
   }
 }
 

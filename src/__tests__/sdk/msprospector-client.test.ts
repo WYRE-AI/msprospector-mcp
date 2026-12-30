@@ -137,6 +137,40 @@ describe("MSProspectorClient", () => {
     expect(String(transport)).not.toContain("Authorization");
   });
 
+  it("logs a sanitized diagnostic when response body cancel fails", async () => {
+    const errorLogs: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      errorLogs.push(args.map(String).join(" "));
+    });
+
+    installFetch(() => {
+      const response = new Response(JSON.stringify({ error: `vendor ${API_KEY}` }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      });
+      if (!response.body) throw new Error("expected response body");
+      vi.spyOn(response.body, "cancel").mockRejectedValue(
+        new Error(`cancel failed Authorization Bearer ${API_KEY}`),
+      );
+      return response;
+    });
+
+    const err = await new MSProspectorClient({ apiKey: API_KEY })
+      .listLeads()
+      .catch((e: unknown) => e);
+
+    expect(err).toMatchObject({
+      status: 401,
+      message: "Reconnect MSProspector with a valid API key",
+    });
+    const logged = errorLogs.join("\n");
+    expect(logged).toContain("msprospector-mcp: failed to cancel upstream response body (HTTP 401)");
+    expect(logged).not.toContain(API_KEY);
+    expect(logged).not.toContain("Authorization");
+    expect(logged).not.toContain("cancel failed");
+    expect(logged).not.toContain(MSPROSPECTOR_ORIGIN);
+  });
+
   it("maps an oversized 401 to the auth error without reading the body", async () => {
     const oversized = "x".repeat(MAX_RESPONSE_BYTES + 1);
     installFetch(
