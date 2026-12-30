@@ -1,0 +1,39 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Split callers (WYREAI-714 / reusable-workflows README): a caller's permissions
+# are a ceiling for every nested job. PR runs the verify-only reusable workflow
+# with read-only grants; push runs the release workflow with write grants.
+# Do not merge these into one job — permissions cannot be conditional.
+# No secrets: inherit — release uses GITHUB_TOKEN only; deploy remains disabled.
+jobs:
+  verify:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      packages: read
+    uses: WYRE-AI/reusable-workflows/.github/workflows/mcp-server-verify.yml@452cef4701de388af3cded74c2973280f2373c1f
+    with:
+      node-version: "22"
+
+  release:
+    if: github.event_name == 'push'
+    permissions:
+      actions: read # security job: SARIF upload reads workflow-run metadata
+      contents: write
+      issues: write
+      pull-requests: write
+      packages: write
+      id-token: write
+      security-events: write
+    # Pinned to reusable-workflows@452cef47, which checks out the release tag
+    # (not main) in the Docker job so the image matches the tagged commit.
+    uses: WYRE-AI/reusable-workflows/.github/workflows/mcp-server-release.yml@452cef4701de388af3cded74c2973280f2373c1f
+    with:
+      server-name: msprospector-mcp
+      image-name: ghcr.io/wyre-ai/msprospector-mcp

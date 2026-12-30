@@ -1,0 +1,36 @@
+{
+  "manifest_version": "0.3",
+  "name": "msprospector-mcp",
+  "display_name": "MSProspector MCP Server",
+  "version": "0.0.0",
+  "description": "MCP server for MSProspector — read-only Lead Signals for MSPs via the Model Context Protocol",
+  "long_description": "Provides AI assistants with structured read access to MSProspector Lead Signals: list and filter leads, inspect a single lead (including contact details), summarize recent activity, and group observed locations. Read-only. Built by WYRE. Lead text is untrusted external content.",
+  "author": { "name": "Wyre Technology", "url": "https://github.com/WYRE-AI" },
+  "repository": { "type": "git", "url": "https://github.com/WYRE-AI/msprospector-mcp" },
+  "homepage": "https://github.com/WYRE-AI/msprospector-mcp",
+  "license": "Apache-2.0",
+  "keywords": ["msprospector", "marketopia", "lead-signals", "msp", "sales", "mcp"],
+  "server": {
+    "type": "node",
+    "entry_point": "dist/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/dist/index.js"],
+      "env": {
+        "MSPROSPECTOR_API_KEY": "${user_config.msprospector_api_key}",
+        "MCP_TRANSPORT": "stdio"
+      }
+    }
+  },
+  "tools_generated": true,
+  "user_config": {
+    "msprospector_api_key": {
+      "type": "string",
+      "title": "MSProspector API Key",
+      "description": "Create a key in MSProspector → Settings → Integrations → REST API. Keys use the prefix msp_live_ and are shown once.",
+      "sensitive": true,
+      "required": true
+    }
+  },
+  "compatibility": { "platforms": ["darwin", "win32", "linux"], "runtimes": { "node": ">=20.0.0" }, "claude_desktop": ">=0.10.0" }
+}
