@@ -1,8 +1,9 @@
 /**
  * HTTP transport fail-closed auth (CWE-306).
  *
- * Startup requires a real CONDUIT_S2S_SECRET unless MCP_ALLOW_INSECURE_DEV=1.
- * That bypass binds 127.0.0.1 only. Known placeholders are rejected.
+ * Startup requires a real CONDUIT_S2S_SECRET (≥32 chars, not placeholder/weak)
+ * unless MCP_ALLOW_INSECURE_DEV=1 with NODE_ENV=development. That bypass binds
+ * 127.0.0.1 only. Unknown AUTH_MODE refuses to start.
  * AUTH_MODE=gateway rejects requests that omit X-MSProspector-API-Key
  * and must not fall back to MSPROSPECTOR_* in process.env.
  */
@@ -10,11 +11,12 @@
 import { createHmac } from "node:crypto";
 import type { Server } from "node:http";
 import { format } from "node:util";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { startHttp } from "../index.js";
 import { DOCUMENTED_LEAD, listResponse } from "./fixtures/leads.js";
 
-const S2S_SECRET = "s2s-do-not-log-7f3a";
+const S2S_SECRET = "test-s2s-fixture-opaque-value-0123456789";
 const ENV_API_KEY = "msp_live_env-api-key-must-not-be-used";
 const HEADER_API_KEY = "msp_live_header-client-key";
 
@@ -27,6 +29,7 @@ const ENV_KEYS = [
   "AUTH_MODE",
   "MSPROSPECTOR_API_KEY",
   "MCP_TRANSPORT",
+  "NODE_ENV",
 ] as const;
 
 const savedEnv = new Map<string, string | undefined>();
@@ -125,6 +128,7 @@ beforeEach(() => {
   delete process.env.MCP_ALLOW_INSECURE_DEV;
   delete process.env.AUTH_MODE;
   delete process.env.MSPROSPECTOR_API_KEY;
+  process.env.NODE_ENV = "production";
   errorLogs = [];
   upstreamCalls = [];
   vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
@@ -169,7 +173,8 @@ describe("HTTP startup", () => {
     "refuses placeholder secret %j and does not log it",
     async (placeholder) => {
       process.env.CONDUIT_S2S_SECRET = placeholder;
-      delete process.env.MCP_ALLOW_INSECURE_DEV;
+      process.env.NODE_ENV = "development";
+      process.env.MCP_ALLOW_INSECURE_DEV = "1";
       const exit = exitSpy();
       await expect(startHttp()).rejects.toThrow("process.exit:1");
       expect(exit).toHaveBeenCalledWith(1);
@@ -181,7 +186,79 @@ describe("HTTP startup", () => {
     },
   );
 
-  it("allows startup with a warning and binds 127.0.0.1 when MCP_ALLOW_INSECURE_DEV=1", async () => {
+  it.each(["a", "x".repeat(31)])(
+    "refuses a short S2S secret without echoing it or its length",
+    async (secret) => {
+      process.env.CONDUIT_S2S_SECRET = secret;
+      const exit = exitSpy();
+      await expect(startHttp()).rejects.toThrow("process.exit:1");
+      expect(exit).toHaveBeenCalledWith(1);
+      const text = logged();
+      expect(text).toBe(
+        "Refusing to start HTTP transport: CONDUIT_S2S_SECRET must be at least 32 characters. Generate one with `openssl rand -hex 32`.",
+      );
+      if (secret.length > 1) {
+        expect(text).not.toContain(secret);
+        expect(text).not.toMatch(/\b3[01]\b/);
+      }
+      assertNoSecrets(text);
+    },
+  );
+
+  it("starts with a 32-character S2S secret", async () => {
+    process.env.CONDUIT_S2S_SECRET = "0123456789abcdef0123456789ABCDEF";
+    const exit = exitSpy();
+    const server = await listen();
+    expect(exit).not.toHaveBeenCalled();
+    expect(server.port).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ["x".repeat(32), "repeated"],
+    ["abcd".repeat(10), "repeated"],
+    ["aabbccdd".repeat(4) + "abab", "too few distinct characters"],
+    ["replace-with-openssl-rand-hex-32-0123456789", "placeholder"],
+  ])("refuses a weak S2S secret without echoing it (%s)", async (secret, reason) => {
+    process.env.CONDUIT_S2S_SECRET = secret;
+    const exit = exitSpy();
+    await expect(startHttp()).rejects.toThrow("process.exit:1");
+    expect(exit).toHaveBeenCalledWith(1);
+    const text = logged();
+    expect(text).toContain("Refusing to start HTTP transport: CONDUIT_S2S_SECRET");
+    expect(text).toContain(reason);
+    expect(text).not.toContain(secret);
+    assertNoSecrets(text, [secret]);
+  });
+
+  it.each(["production", "staging", ""])(
+    "refuses insecure dev with NODE_ENV=%j before any secret check",
+    async (env) => {
+      process.env.NODE_ENV = env;
+      process.env.CONDUIT_S2S_SECRET = "changeme";
+      process.env.MCP_ALLOW_INSECURE_DEV = "1";
+      const exit = exitSpy();
+      await expect(startHttp()).rejects.toThrow("process.exit:1");
+      expect(exit).toHaveBeenCalledWith(1);
+      expect(logged()).toContain(
+        "Refusing to start HTTP transport: MCP_ALLOW_INSECURE_DEV requires NODE_ENV=development.",
+      );
+    },
+  );
+
+  it.each(["", "0", "false"])(
+    "ignores the insecure-dev flag value %j outside development",
+    async (flag) => {
+      process.env.MCP_ALLOW_INSECURE_DEV = flag;
+      process.env.CONDUIT_S2S_SECRET = S2S_SECRET;
+      const exit = exitSpy();
+      const server = await listen();
+      expect(exit).not.toHaveBeenCalled();
+      expect(server.port).toBeGreaterThan(0);
+    },
+  );
+
+  it("allows startup with a warning and binds 127.0.0.1 when MCP_ALLOW_INSECURE_DEV=1 in development", async () => {
+    process.env.NODE_ENV = " Development ";
     process.env.MCP_ALLOW_INSECURE_DEV = "1";
     delete process.env.MCP_HTTP_HOST;
     const exit = exitSpy();
@@ -194,6 +271,7 @@ describe("HTTP startup", () => {
   it.each(["0.0.0.0", "10.1.2.3"])(
     "refuses the dev bypass when MCP_HTTP_HOST is %s",
     async (host) => {
+      process.env.NODE_ENV = "development";
       process.env.MCP_ALLOW_INSECURE_DEV = "1";
       process.env.MCP_HTTP_HOST = host;
       const exit = exitSpy();
@@ -208,6 +286,34 @@ describe("HTTP startup", () => {
     process.env.MCP_HTTP_HOST = "0.0.0.0";
     const server = await listen();
     expect(server.address).toBe("0.0.0.0");
+  });
+
+  it.each(["Gateway", "garbage", " gateway2", "ENV"])("refuses AUTH_MODE=%j", async (mode) => {
+    process.env.CONDUIT_S2S_SECRET = S2S_SECRET;
+    process.env.AUTH_MODE = mode;
+    process.env.MSPROSPECTOR_API_KEY = ENV_API_KEY;
+    const exit = exitSpy();
+    await expect(startHttp()).rejects.toThrow("process.exit:1");
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(logged()).toContain(`AUTH_MODE must be 'gateway' or 'env'. Got ${JSON.stringify(mode)}.`);
+  });
+
+  it.each([undefined, "", " env "])("treats AUTH_MODE=%j as env", async (mode) => {
+    process.env.CONDUIT_S2S_SECRET = S2S_SECRET;
+    process.env.MSPROSPECTOR_API_KEY = ENV_API_KEY;
+    if (mode === undefined) delete process.env.AUTH_MODE;
+    else process.env.AUTH_MODE = mode;
+    installFetchMock();
+    const exit = exitSpy();
+    const server = await listen();
+    expect(exit).not.toHaveBeenCalled();
+    const response = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
+      method: "POST",
+      headers: mcpHeaders({ "x-gateway-s2s": mintS2sHeader(S2S_SECRET) }),
+      body: toolCall("msprospector_get_status"),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("connected");
   });
 });
 
@@ -242,6 +348,32 @@ describe("HTTP authentication", () => {
     assertNoSecrets(await invalid.text());
     assertNoSecrets(logged());
     expect(upstreamCalls).toEqual([]);
+  });
+
+  it("logs a fixed message with status only for unexpected HTTP errors", async () => {
+    const leak = `unexpected-detail:${HEADER_API_KEY}`;
+    vi.spyOn(StreamableHTTPServerTransport.prototype, "handleRequest").mockRejectedValue(
+      new Error(leak),
+    );
+    const server = await listen();
+    const response = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
+      method: "POST",
+      headers: mcpHeaders({
+        "x-gateway-s2s": mintS2sHeader(S2S_SECRET),
+        "x-msprospector-api-key": HEADER_API_KEY,
+      }),
+      body: toolCall("msprospector_get_status"),
+    });
+    const body = await response.text();
+    expect(response.status).toBe(500);
+    expect(body).toContain("Internal error");
+    expect(body).not.toContain(leak);
+    const text = logged();
+    expect(text).toContain("msprospector-mcp: unexpected HTTP request error (HTTP 500)");
+    expect(text).not.toContain(leak);
+    expect(text).not.toContain("unexpected-detail");
+    assertNoSecrets(text);
+    assertNoSecrets(body);
   });
 
   it("returns 401 in gateway mode without credential headers and does not use env credentials", async () => {

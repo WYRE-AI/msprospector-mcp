@@ -17,10 +17,13 @@
  *   X-MSProspector-API-Key
  *   Gateway mode never falls back to MSPROSPECTOR_* env credentials.
  *
- * HTTP transport refuses to start unless CONDUIT_S2S_SECRET is a real secret.
- * Known placeholders are rejected. MCP_ALLOW_INSECURE_DEV=1 is a local-only
- * escape hatch: it logs a warning, skips X-Gateway-S2S, and binds 127.0.0.1 only.
- * A configured secret honors MCP_HTTP_HOST (default 127.0.0.1 when unset).
+ * HTTP transport refuses to start unless CONDUIT_S2S_SECRET is a real secret
+ * (trimmed length ≥ 32, not a known/placeholder-like value). Known placeholders
+ * and weak secrets are rejected. MCP_ALLOW_INSECURE_DEV=1 is a local-only
+ * escape hatch and requires NODE_ENV=development: it logs a warning, skips
+ * X-Gateway-S2S, and binds 127.0.0.1 only. A configured secret honors
+ * MCP_HTTP_HOST (default 127.0.0.1 when unset). Unknown AUTH_MODE refuses to
+ * start. Unexpected HTTP errors are logged as a fixed message plus status only.
  * /health stays unauthenticated and does not read credentials.
  * Streamable HTTP is served at /mcp. stdio does not use S2S auth.
  */
@@ -72,6 +75,8 @@ function buildServer(): Server {
 /** Hosts the insecure-dev bypass is allowed to bind. Anything else is refused. */
 const LOOPBACK_HOST = "127.0.0.1";
 
+const MIN_S2S_SECRET_LENGTH = 32;
+
 /**
  * Public example values. A copied placeholder must not verify as a real secret,
  * or anyone who knows the example can forge X-Gateway-S2S.
@@ -89,6 +94,27 @@ const KNOWN_PLACEHOLDER_SECRETS = new Set([
   "s2s-secret",
 ]);
 
+const MISSING_S2S_SECRET_ERROR =
+  "Refusing to start HTTP transport: CONDUIT_S2S_SECRET is empty. " +
+  "Set CONDUIT_S2S_SECRET, or set MCP_ALLOW_INSECURE_DEV=1 for local development only.";
+
+const PLACEHOLDER_S2S_SECRET_ERROR =
+  "Refusing to start HTTP transport: CONDUIT_S2S_SECRET is a known placeholder. " +
+  "Generate a secret with `openssl rand -hex 32` and set CONDUIT_S2S_SECRET to that value. " +
+  "MCP_ALLOW_INSECURE_DEV does not bypass a placeholder secret.";
+
+const SHORT_S2S_SECRET_ERROR =
+  "Refusing to start HTTP transport: CONDUIT_S2S_SECRET must be at least 32 characters. " +
+  "Generate one with `openssl rand -hex 32`.";
+
+const INSECURE_DEV_NODE_ENV_ERROR =
+  "Refusing to start HTTP transport: MCP_ALLOW_INSECURE_DEV requires NODE_ENV=development.";
+
+const INSECURE_DEV_WARNING =
+  "SECURITY WARNING: CONDUIT_S2S_SECRET is empty and MCP_ALLOW_INSECURE_DEV=1. " +
+  "HTTP MCP is not enforcing X-Gateway-S2S and is limited to loopback (127.0.0.1). " +
+  "Do not use this outside local development.";
+
 function refuseStart(message: string): never {
   console.error(message);
   process.exit(1);
@@ -104,33 +130,69 @@ function headerValue(value: string | string[] | undefined): string | undefined {
 }
 
 /**
- * Secret for X-Gateway-S2S. Read at HTTP startup, not module load, and never logged.
- * Empty is fail-closed unless MCP_ALLOW_INSECURE_DEV=1. A known placeholder always
+ * Placeholder-looking, a short pattern repeated (e.g. "aaaa..." or "abcabc..."),
+ * or low variety. Never echoes the value.
+ */
+function weakS2sSecretProblem(secret: string): string | null {
+  if (/replace|changeme|change-me|placeholder|example|your-?secret/i.test(secret)) {
+    return "looks like a placeholder";
+  }
+  if (/^(.{1,8}?)\1+$/.test(secret)) return "is a repeated character pattern";
+  if (new Set(secret).size < 8) return "has too few distinct characters";
+  return null;
+}
+
+/**
+ * Secret for X-Gateway-S2S. Read at HTTP startup, not module load, and never logged
+ * (including length). Empty is fail-closed unless MCP_ALLOW_INSECURE_DEV=1 with
+ * NODE_ENV=development. A known placeholder, short (<32), or weak secret always
  * refuses to start, including when that flag is set.
  */
 function resolveHttpS2s(): { secret: string; insecureDev: boolean } {
-  const raw = (process.env.CONDUIT_S2S_SECRET ?? "").trim();
-  if (raw && KNOWN_PLACEHOLDER_SECRETS.has(raw.toLowerCase())) {
+  const devFlag = (process.env.MCP_ALLOW_INSECURE_DEV ?? "").trim().toLowerCase();
+  if (
+    devFlag !== "" &&
+    devFlag !== "0" &&
+    devFlag !== "false" &&
+    (process.env.NODE_ENV ?? "").trim().toLowerCase() !== "development"
+  ) {
+    refuseStart(INSECURE_DEV_NODE_ENV_ERROR);
+  }
+
+  const secret = (process.env.CONDUIT_S2S_SECRET ?? "").trim();
+  if (secret && KNOWN_PLACEHOLDER_SECRETS.has(secret.toLowerCase())) {
+    refuseStart(PLACEHOLDER_S2S_SECRET_ERROR);
+  }
+  if (secret.length > 0 && secret.length < MIN_S2S_SECRET_LENGTH) {
+    refuseStart(SHORT_S2S_SECRET_ERROR);
+  }
+  const weak = secret ? weakS2sSecretProblem(secret) : null;
+  if (weak) {
     refuseStart(
-      "Refusing to start HTTP transport: CONDUIT_S2S_SECRET is a known placeholder. " +
-        "Generate a secret with `openssl rand -hex 32` and set CONDUIT_S2S_SECRET to that value.",
+      `Refusing to start HTTP transport: CONDUIT_S2S_SECRET ${weak}. ` +
+        "Generate one with `openssl rand -hex 32`.",
     );
   }
-  if (raw) return { secret: raw, insecureDev: false };
+  if (secret) return { secret, insecureDev: false };
 
   if (process.env.MCP_ALLOW_INSECURE_DEV === "1") {
-    console.error(
-      "SECURITY WARNING: CONDUIT_S2S_SECRET is empty and MCP_ALLOW_INSECURE_DEV=1. " +
-        "HTTP MCP is not enforcing X-Gateway-S2S and is limited to loopback (127.0.0.1). " +
-        "Do not use this outside local development.",
-    );
+    console.error(INSECURE_DEV_WARNING);
     return { secret: "", insecureDev: true };
   }
 
-  refuseStart(
-    "Refusing to start HTTP transport: CONDUIT_S2S_SECRET is empty. " +
-      "Set CONDUIT_S2S_SECRET, or set MCP_ALLOW_INSECURE_DEV=1 for local development only.",
-  );
+  refuseStart(MISSING_S2S_SECRET_ERROR);
+}
+
+/**
+ * AUTH_MODE for HTTP: unset or empty is env (local default); gateway is explicit.
+ * Anything else refuses to start so unknown values never fall through to env credentials.
+ */
+function resolveAuthMode(): "gateway" | "env" {
+  const raw = process.env.AUTH_MODE ?? "";
+  const mode = raw.trim();
+  if (mode === "" || mode === "env") return "env";
+  if (mode === "gateway") return "gateway";
+  refuseStart(`AUTH_MODE must be 'gateway' or 'env'. Got ${JSON.stringify(raw.slice(0, 40))}.`);
 }
 
 /**
@@ -167,20 +229,23 @@ function credentialsFromHeaders(req: IncomingMessage): MSProspectorCredentials |
 /**
  * Start the Streamable HTTP listener and return the bound server.
  *
- * Requires a real `CONDUIT_S2S_SECRET` unless `MCP_ALLOW_INSECURE_DEV=1`.
- * The insecure-dev bypass binds `127.0.0.1` only. Host and port come from
- * `MCP_HTTP_HOST` / `MCP_HTTP_PORT` (or `PORT`). Gateway mode (`AUTH_MODE=gateway`)
- * reads `X-MSProspector-API-Key` per request and never falls back to env keys.
+ * Requires a real `CONDUIT_S2S_SECRET` (≥32 chars, not placeholder/weak) unless
+ * `MCP_ALLOW_INSECURE_DEV=1` with `NODE_ENV=development`. The insecure-dev
+ * bypass binds `127.0.0.1` only. Host and port come from `MCP_HTTP_HOST` /
+ * `MCP_HTTP_PORT` (or `PORT`). Gateway mode (`AUTH_MODE=gateway`) reads
+ * `X-MSProspector-API-Key` per request and never falls back to env keys.
+ * Unknown `AUTH_MODE` values refuse to start.
  *
  * The caller owns the returned server and must `close()` it. Startup failures
- * (missing/placeholder secret, invalid port, insecure-dev on a non-loopback
- * host) refuse to listen and terminate via `process.exit(1)`.
+ * (missing/placeholder/short/weak secret, invalid AUTH_MODE/port, insecure-dev
+ * outside development or on a non-loopback host) refuse to listen and
+ * terminate via `process.exit(1)`.
  */
 export async function startHttp(): Promise<HttpServer> {
   const { secret: s2sSecret, insecureDev } = resolveHttpS2s();
   const host = resolveBindHost(insecureDev);
   const port = resolveHttpPort();
-  const isGatewayMode = process.env.AUTH_MODE === "gateway";
+  const isGatewayMode = resolveAuthMode() === "gateway";
 
   const httpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
     let url: URL;
@@ -279,11 +344,13 @@ export async function startHttp(): Promise<HttpServer> {
     };
 
     // Guard every request: an unhandled rejection here could otherwise reach a
-    // global handler and crash the container. Never rethrow.
-    run().catch((err: unknown) => {
-      console.error("msprospector-mcp request error:", err);
+    // global handler and crash the container. Never rethrow. Do not log the
+    // error object — it may contain request/credential material.
+    run().catch(() => {
+      const status = 500;
+      console.error(`msprospector-mcp: unexpected HTTP request error (HTTP ${status})`);
       if (!res.headersSent) {
-        res.writeHead(500, { "Content-Type": "application/json" });
+        res.writeHead(status, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
             jsonrpc: "2.0",
