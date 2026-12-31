@@ -28,9 +28,9 @@ Copy [`.env.example`](.env.example).
 | `MCP_TRANSPORT` | No | `stdio` | `stdio` or `http` |
 | `MCP_HTTP_PORT` / `PORT` | No | `8080` | HTTP listen port |
 | `MCP_HTTP_HOST` | No | `127.0.0.1` when a secret is set and unset | Bind address. Image sets `0.0.0.0`. |
-| `AUTH_MODE` | No | `env` outside the image | `env` or `gateway`. Image/Compose default to `gateway`. |
-| `CONDUIT_S2S_SECRET` | Yes for HTTP | — | Service-to-service secret. Empty or known placeholders refuse to start. |
-| `MCP_ALLOW_INSECURE_DEV` | No | unset | Set to `1` only for local HTTP without S2S; binds `127.0.0.1` only. |
+| `AUTH_MODE` | No | `env` outside the image | `env` or `gateway` only; unknown values refuse to start. Image/Compose default to `gateway`. |
+| `CONDUIT_S2S_SECRET` | Yes for HTTP | — | Service-to-service secret (≥32 chars). Empty, short, known/placeholder-like, or weak values refuse to start. |
+| `MCP_ALLOW_INSECURE_DEV` | No | unset | Set to `1` only with `NODE_ENV=development` for local HTTP without S2S; binds `127.0.0.1` only. |
 
 ### Gateway mode
 
@@ -70,6 +70,7 @@ node dist/index.js
 
 # Local HTTP (dev bypass)
 export MCP_TRANSPORT=http
+export NODE_ENV=development
 export MCP_ALLOW_INSECURE_DEV=1
 export AUTH_MODE=env
 export MSPROSPECTOR_API_KEY=msp_live_…
